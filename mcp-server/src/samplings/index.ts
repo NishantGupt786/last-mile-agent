@@ -64,108 +64,108 @@ export function registerSamplings(server: McpServer) {
     }
   );
 
-  server.tool(
-    "analyze-evidence",
-    "Perform AI-powered analysis of incident evidence to automatically assess severity, determine fault, and provide structured evaluation results. Uses advanced reasoning to examine incident descriptions and metadata, returning confidence-scored verdicts and explanatory summaries. Essential for automated incident triage and investigation support.",
-    {
-      title: "Analyze Evidence",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: true,
-    },
-    async (params: { incidentId?: number }) => {
-      if (!params?.incidentId) {
-        return {
-          content: [{ type: "text", text: "No incidentId provided" }],
-        };
-      }
+//   server.tool(
+//     "analyze-evidence",
+//     "Perform AI-powered analysis of incident evidence to automatically assess severity, determine fault, and provide structured evaluation results. Uses advanced reasoning to examine incident descriptions and metadata, returning confidence-scored verdicts and explanatory summaries. Essential for automated incident triage and investigation support.",
+//     {
+//       title: "Analyze Evidence",
+//       readOnlyHint: false,
+//       destructiveHint: false,
+//       idempotentHint: true,
+//       openWorldHint: true,
+//     },
+//     async (params: { incidentId?: number }) => {
+//       if (!params?.incidentId) {
+//         return {
+//           content: [{ type: "text", text: "No incidentId provided" }],
+//         };
+//       }
 
-      const incident = await prisma.incident.findUnique({
-        where: { id: params.incidentId },
-        select: { description: true, metadata: true },
-      });
+//       const incident = await prisma.incident.findUnique({
+//         where: { id: params.incidentId },
+//         select: { description: true, metadata: true },
+//       });
 
-      if (!incident) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `No incident found for id ${params.incidentId}`,
-            },
-          ],
-        };
-      }
+//       if (!incident) {
+//         return {
+//           content: [
+//             {
+//               type: "text",
+//               text: `No incident found for id ${params.incidentId}`,
+//             },
+//           ],
+//         };
+//       }
 
-      const res = await server.server.request(
-        {
-          method: "sampling/createMessage",
-          params: {
-            messages: [
-              {
-                role: "user",
-                content: {
-                  type: "text",
-                  text: `You are an expert incident investigator. 
-Your task is to analyze the following incident and provide a JSON object with your assessment.
+//       const res = await server.server.request(
+//         {
+//           method: "sampling/createMessage",
+//           params: {
+//             messages: [
+//               {
+//                 role: "user",
+//                 content: {
+//                   type: "text",
+//                   text: `You are an expert incident investigator. 
+// Your task is to analyze the following incident and provide a JSON object with your assessment.
 
-Incident details:
-${JSON.stringify(incident, null, 2)}
+// Incident details:
+// ${JSON.stringify(incident, null, 2)}
 
-Instructions for output:
-- Output ONLY valid JSON — no explanations, no markdown, no extra text.
-- The JSON must have exactly these keys:
-  1. "verdict": one of ["severe", "moderate", "minor", "inconclusive"]
-  2. "confidence": a number between 0 and 1 (representing how certain you are in your verdict)
-  3. "summary": a concise 1-2 sentence explanation of your reasoning
+// Instructions for output:
+// - Output ONLY valid JSON — no explanations, no markdown, no extra text.
+// - The JSON must have exactly these keys:
+//   1. "verdict": one of ["severe", "moderate", "minor", "inconclusive"]
+//   2. "confidence": a number between 0 and 1 (representing how certain you are in your verdict)
+//   3. "summary": a concise 1-2 sentence explanation of your reasoning
 
-Example output format:
-{
-  "verdict": "moderate",
-  "confidence": 0.78,
-  "summary": "The incident shows property damage but no injuries, suggesting a moderate severity."
-}
+// Example output format:
+// {
+//   "verdict": "moderate",
+//   "confidence": 0.78,
+//   "summary": "The incident shows property damage but no injuries, suggesting a moderate severity."
+// }
 
-Now provide your JSON response based on the incident.`,
-                },
-              },
-            ],
-            maxTokens: 1024,
-          },
-        },
-        CreateMessageResultSchema
-      );
+// Now provide your JSON response based on the incident.`,
+//                 },
+//               },
+//             ],
+//             maxTokens: 1024,
+//           },
+//         },
+//         CreateMessageResultSchema
+//       );
 
-      if (res.content.type !== "text") {
-        return {
-          content: [{ type: "text", text: "Failed to analyze incident" }],
-        };
-      }
+//       if (res.content.type !== "text") {
+//         return {
+//           content: [{ type: "text", text: "Failed to analyze incident" }],
+//         };
+//       }
 
-      try {
-        const analysis = JSON.parse(
-          res.content.text
-            .trim()
-            .replace(/^```json/, "")
-            .replace(/```$/, "")
-            .trim()
-        );
+//       try {
+//         const analysis = JSON.parse(
+//           res.content.text
+//             .trim()
+//             .replace(/^```json/, "")
+//             .replace(/```$/, "")
+//             .trim()
+//         );
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Verdict: ${analysis.verdict}\nConfidence: ${analysis.confidence}\nSummary: ${analysis.summary}`,
-            },
-          ],
-        };
-      } catch {
-        return {
-          content: [{ type: "text", text: "Failed to parse LLM analysis" }],
-        };
-      }
-    }
-  );
+//         return {
+//           content: [
+//             {
+//               type: "text",
+//               text: `Verdict: ${analysis.verdict}\nConfidence: ${analysis.confidence}\nSummary: ${analysis.summary}`,
+//             },
+//           ],
+//         };
+//       } catch {
+//         return {
+//           content: [{ type: "text", text: "Failed to parse LLM analysis" }],
+//         };
+//       }
+//     }
+//   );
 
   server.tool(
     "create-random-food-delivery-incident",

@@ -1,9 +1,28 @@
 import { z } from "zod";
+import fs from "fs/promises";
+import path from "path";
 import { prisma } from "../lib/database.js";
 import { randomUUID } from "crypto";
 import { sendEmail } from "../lib/email.js";
+import { lookup as mimeLookup } from "mime-types";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CreateMessageResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { config } from "../config/index.js";
+import { fileURLToPath } from "url";
+import {
+  GoogleGenerativeAI,
+  GenerationConfig,
+  Part,
+} from "@google/generative-ai";
+
+const s3 = new S3Client({
+  region: config.aws.region,
+  credentials: {
+    accessKeyId: config.aws.accessKeyId,
+    secretAccessKey: config.aws.secretAccessKey,
+  },
+});
 
 const EvidenceSchema = z.object({
   type: z.enum(["photo", "video", "text", "audio", "document"]),
@@ -17,6 +36,7 @@ const EvidenceSchema = z.object({
     })
     .optional(),
   tags: z.array(z.string()).optional(),
+  imageUrls: z.array(z.string()).optional(),
 });
 
 type Evidence = z.infer<typeof EvidenceSchema>;
@@ -126,28 +146,14 @@ Description: "${description}"`,
   );
 
   mkTool(
-    "collect_evidence",
-    "Systematically collect and catalog digital evidence (photos, videos, documents, audio recordings, text descriptions) related to delivery incidents, disputes, or quality issues. Automatically generates AI-powered tags for evidence categorization and creates structured incident records for investigation.",
+    "collect_and_analyze_evidence",
+    "Analyze incident evidence (images in /uploads) for severity and fault, then upload to S3 and store results in the database.",
     z.object({
-      scenarioId: z
-        .string()
-        .optional()
-        .describe(
-          "Unique identifier for the incident scenario this evidence relates to"
-        ),
-      evidence: z
-        .array(EvidenceSchema)
-        .min(1)
-        .describe(
-          "Array of evidence items including photos, videos, documents, audio, or text descriptions"
-        ),
-      orderId: z
-        .string()
-        .optional()
-        .describe("ID of the order this evidence relates to (if applicable)"),
+      scenarioId: z.string().optional(),
+      orderId: z.string().optional(),
     }),
     {
-      title: "Collect Evidence",
+      title: "Collect & Analyze Evidence",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -155,31 +161,140 @@ Description: "${description}"`,
     },
     async ({
       scenarioId,
-      evidence,
       orderId,
     }: {
       scenarioId?: string;
-      evidence: Evidence[];
       orderId?: string;
     }) => {
-      const enrichedEvidence = await Promise.all(
-        evidence.map(async (e) => {
-          if (e.description && !e.tags) {
-            const aiTags = await getAITagsFromDescription(e.description);
-            return { ...e, tags: aiTags };
-          }
-          return e;
-        })
+      const uploadedUrls: string[] = [];
+      const __filename = fileURLToPath(import.meta.url);
+      const __dirname = path.dirname(__filename);
+      const uploadDir = path.resolve(__dirname, "../../uploads");
+
+      let files: string[] = [];
+      try {
+        files = await fs.readdir(uploadDir);
+      } catch {
+        files = [];
+      }
+
+      const imageFiles = files.filter((f) =>
+        /\.(png|jpe?g|webp|gif|bmp|tiff|heic|heif)$/i.test(f)
       );
 
+      const aiPrompt = `
+You are an expert incident investigator specializing in analyzing delivery and food-related issues. 
+You will be given images encoded as base64 strings about the incident.
+Your job is to carefully analyze the images, assess the incident and produce a structured JSON assessment.
+
+Instructions for your response:
+- Respond with ONLY valid JSON. Do not include explanations, markdown, comments, or any other text outside of the JSON object.  
+- The JSON must contain **exactly** the following three keys:  
+  1. "verdict": a categorical judgment of severity, chosen from this set only: ["severe", "moderate", "minor", "inconclusive"]  
+  2. "confidence": a numeric probability score between 0 and 1 (float), representing how confident you are in your verdict  
+  3. "summary": a concise 1-2 sentence rationale summarizing why you reached the verdict, based strictly on the incident evidence  
+
+Additional requirements:
+- Your "verdict" should reflect the **overall severity of the incident**, weighing factors such as food safety risks, customer experience, package condition, and potential harm.  
+- If the evidence is unclear, contradictory, or insufficient, you may use "inconclusive".  
+- Your "confidence" value must always be a decimal number between 0 and 1 (e.g., 0.65, 0.92).  
+- The "summary" must be neutral, factual, and avoid speculation.  
+
+Example output (structure only):
+{
+  "verdict": "moderate",
+  "confidence": 0.78,
+  "summary": "The food container is visibly damaged but the contents appear edible, indicating moderate severity."
+}
+
+Now, based strictly on the incident details provided, output your JSON response.
+`;
+
+      // Step 1: Analyze with Gemini via sampling
+      let analysis = {
+        verdict: "inconclusive",
+        confidence: 0,
+        summary: "Analysis failed.",
+      };
+
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!);
+
+      // 2. Configure the model to return JSON
+      const generationConfig: GenerationConfig = {
+        responseMimeType: "application/json",
+        maxOutputTokens: 1024, // Renamed from maxTokens
+      };
+
+      const model = genAI.getGenerativeModel({
+        model: "gemini-2.5-flash",
+        generationConfig,
+      });
+
+      if (imageFiles.length > 0) {
+        // 3. Map image files to the format Google's API expects (Part object)
+        const imageParts: Part[] = await Promise.all(
+          imageFiles.map(async (name) => {
+            const fullPath = path.join(uploadDir, name);
+            const data = await fs.readFile(fullPath);
+            return {
+              inlineData: {
+                data: data.toString("base64"),
+                mimeType: mimeLookup(name) || "image/png", // Make sure mimeType is correct
+              },
+            };
+          })
+        );
+
+        try {
+          // 4. Send the prompt text and image parts to the API
+          const result = await model.generateContent([aiPrompt, ...imageParts]);
+          const response = result.response;
+
+          // 5. The API response text is already a clean JSON string
+          analysis = JSON.parse(response.text());
+
+          console.log(analysis);
+        } catch (error) {
+          console.error("Error calling Gemini API:", error);
+          // Handle the error appropriately
+        }
+      }
+
+      // Step 2: Upload images to S3
+      for (const name of imageFiles) {
+        const fullPath = path.join(uploadDir, name);
+        const body = await fs.readFile(fullPath);
+        const ext = path.extname(name).toLowerCase() || ".bin";
+        const key = `incidents/${randomUUID()}${ext}`;
+        const contentType =
+          (mimeLookup(ext) as string) || "application/octet-stream";
+
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: config.aws.s3Bucket,
+            Key: key,
+            Body: body,
+            ContentType: contentType,
+          })
+        );
+
+        uploadedUrls.push(
+          `https://${config.aws.s3Bucket}.s3.${config.aws.region}.amazonaws.com/${key}`
+        );
+
+        // try {
+        //   await fs.unlink(fullPath);
+        // } catch {}
+      }
+
+      // Step 3: Save to DB
       const rec = await prisma.incident.create({
         data: {
           orderId: orderId ? Number(orderId) : null,
           scenarioId: scenarioId ?? null,
-          description: `Evidence collected: ${enrichedEvidence
-            .map((e) => e.type)
-            .join(", ")}`,
-          metadata: JSON.stringify(enrichedEvidence, null, 2),
+          description: analysis.summary,
+          imageUrls: uploadedUrls,
+          metadata: JSON.stringify({ uploadedUrls, analysis }, null, 2),
           createdAt: new Date(),
         },
       });
@@ -187,7 +302,11 @@ Description: "${description}"`,
       return {
         uploaded: true,
         recordId: rec.id,
-        items: enrichedEvidence.length,
+        images: uploadedUrls,
+        verdict: analysis.verdict,
+        confidence: analysis.confidence,
+        summary: analysis.summary,
+        directory: uploadDir,
       };
     }
   );

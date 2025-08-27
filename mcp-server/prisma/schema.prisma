@@ -67,6 +67,7 @@ model Incident {
 
   orderId     Int?
   order       Order?   @relation(fields: [orderId], references: [id])
+  imageUrls   String[]
 }
 
 model PackagingFeedback {

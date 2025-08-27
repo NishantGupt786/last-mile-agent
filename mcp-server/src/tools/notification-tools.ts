@@ -2,6 +2,7 @@ import { z } from "zod";
 import { prisma } from "../lib/database.js";
 import { sendEmail } from "../lib/email.js";
 import axios from "axios";
+import { buildEmailTemplate } from "../utils.js";
 
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!;
@@ -53,7 +54,9 @@ export function registerNotificationTools(mkTool: any) {
         throw new Error(`Email not found for customer ${params.customerId}`);
       }
 
-      await sendEmail(user.email, params.subject, params.message, true);
+      const html = buildEmailTemplate(params.subject, params.message);
+
+      await sendEmail(user.email, params.subject, html, true);
 
       return {
         customerId: params.customerId,
@@ -90,7 +93,9 @@ export function registerNotificationTools(mkTool: any) {
         throw new Error(`Email not found for merchant ${params.merchantId}`);
       }
 
-      await sendEmail(merchant.email, params.subject, params.message, true);
+      const html = buildEmailTemplate(params.subject, params.message);
+
+      await sendEmail(merchant.email, params.subject, html, true);
 
       return {
         merchantId: params.merchantId,
@@ -128,10 +133,12 @@ export function registerNotificationTools(mkTool: any) {
         throw new Error(`Driver with ID ${params.driverId} not found`);
       }
 
+      const html = buildEmailTemplate(params.subject, params.message);
+
       await sendEmail(
         "nishantgupta2325@gmail.com",
         params.subject,
-        params.message,
+        html,
         true
       );
 
