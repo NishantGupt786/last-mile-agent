@@ -1,179 +1,132 @@
-from langchain_mcp_adapters.client import load_mcp_tools
-from langgraph.graph import StateGraph
-from langchain_core.messages import HumanMessage, AIMessageChunk
-from typing import AsyncGenerator
-from mcp_config import mcp_config
-from graph import build_agent_graph, AgentState
-from langchain_mcp_adapters.sessions import create_session
+import asyncio
 import json
 import logging
 import warnings
+from typing import AsyncGenerator
 
-# Suppress all warnings from the entire Google GenAI package
+import nest_asyncio
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from rich.markdown import Markdown  # <-- IMPORT THE MARKDOWN CLASS
+
+from graph import AgentState, build_agent_graph
+from mcp_config import mcp_config
+from langchain_core.messages import (AIMessage, HumanMessage,
+                                     ToolMessage)
+from langchain_mcp_adapters.client import load_mcp_tools
+from langchain_mcp_adapters.sessions import create_session
+from langgraph.graph import StateGraph
+
+# --- Configuration ---
+console = Console()
 logging.getLogger('langchain_google_genai').setLevel(logging.ERROR)
-
-# Also try these specific module patterns
-logging.getLogger('langchain_google_genai.functions_utils').setLevel(logging.ERROR)
-logging.getLogger('langchain_google_genai.chat_models').setLevel(logging.ERROR)
-
-# More aggressive warning suppression
-warnings.filterwarnings("ignore", message=".*not supported in schema.*")
-warnings.filterwarnings("ignore", message=".*Key.*is not supported.*")
-
-async def stream_graph_response(input: AgentState, graph: StateGraph, config: dict = {}) -> AsyncGenerator[str, None]:
-    buffer = ""
-    tool_calls_buffer = []
-    
-    async for message_chunk, _ in graph.astream(
-        input=input,
-        stream_mode="messages", 
-        config=config
-    ):
-        if isinstance(message_chunk, AIMessageChunk):
-            if message_chunk.content:
-                buffer += message_chunk.content
-                
-            if message_chunk.tool_call_chunks:
-                for tool_chunk in message_chunk.tool_call_chunks:
-                    tool_name = tool_chunk.get("name", "")
-                    args = tool_chunk.get("args", "")
-                    if tool_name and args:
-                        tool_calls_buffer.append(f"=== TOOL CALL: {tool_name} ===\n{json.dumps(args, indent=2)}")
-                        
-            if message_chunk.response_metadata and message_chunk.response_metadata.get("finish_reason") == "STOP":
-                # Parse reasoning and resolution from buffer
-                reasoning = ""
-                resolution = ""
-                
-                if "Reasoning:" in buffer:
-                    parts = buffer.split("Final Resolution:")
-                    reasoning_part = parts[0].split("Reasoning:")[-1].strip()
-                    reasoning = reasoning_part.replace("Tool Calls:", "").strip()
-                    
-                    if len(parts) > 1:
-                        resolution = parts[1].strip()
-                
-                # Yield clean, organized output
-                if reasoning:
-                    yield f"\n=== REASONING ===\n{reasoning}\n"
-                    
-                if tool_calls_buffer:
-                    yield f"\n=== TOOL CALLS ===\n"
-                    for tool_call in tool_calls_buffer:
-                        yield f"{tool_call}\n\n"
-                        
-                if resolution:
-                    yield f"\n=== FINAL RESOLUTION ===\n{resolution}\n"
+warnings.filterwarnings("ignore", message=".*not supported.*")
 
 
-
+# --- MCP Resource Helpers ---
 async def list_resources(session):
-    """List all available resources from the MCP server."""
     try:
         result = await session.list_resources()
         return result.resources if hasattr(result, 'resources') else []
     except Exception as e:
-        print(f"[ERROR] Failed to list resources: {e}")
+        console.print(f"[red][ERROR][/red] Failed to list resources: {e}")
         return []
 
 
 async def read_resource(session, resource_uri: str):
-    """Read content from a specific MCP resource."""
     try:
         result = await session.read_resource(resource_uri)
         if result and hasattr(result, 'contents'):
-            content_parts = []
-            for content in result.contents:
-                if hasattr(content, 'text'):
-                    content_parts.append(content.text)
-                elif hasattr(content, 'blob'):
-                    content_parts.append(f"[Binary content: {len(content.blob)} bytes]")
-            return "\n".join(content_parts)
-        return "No content found"
+            return "\n".join([c.text for c in result.contents if hasattr(c, 'text')])
+        return "No text content found"
     except Exception as e:
-        return f"Error reading resource: {e}"
+        return f"[red]Error reading resource:[/red] {e}"
 
 
 async def handle_resource_commands(user_input: str, session):
-    """Handle special resource-related commands."""
     if user_input.lower() == "resources":
         resources = await list_resources(session)
         if resources:
-            print("\n=== AVAILABLE RESOURCES ===")
-            for i, resource in enumerate(resources, 1):
-                print(f"{i}. URI: {resource.uri}")
-                print(f"   Name: {resource.name}")
-                print(f"   Type: {resource.mimeType}")
-                if hasattr(resource, 'description') and resource.description:
-                    print(f"   Description: {resource.description}")
-                print()
+            table = Table(title="Available MCP Resources", show_lines=True)
+            table.add_column("URI", style="cyan")
+            table.add_column("Name", style="green")
+            table.add_column("Type")
+            for r in resources:
+                table.add_row(r.uri, r.name, r.mimeType)
+            console.print(table)
         else:
-            print("\nNo resources available.")
+            console.print("[yellow]No resources available.[/yellow]")
         return True
-    
     elif user_input.lower().startswith("read "):
         resource_uri = user_input[5:].strip()
-        print(f"\n=== READING RESOURCE: {resource_uri} ===")
+        console.print(Panel(f"[bold]Reading Resource:[/bold] {resource_uri}", style="cyan"))
         content = await read_resource(session, resource_uri)
-        print(content)
+        console.print(Markdown(content)) # Render resource content as markdown too
         return True
-    
     return False
 
 
+# --- Main Application Logic ---
 async def main():
     server_name = "lastMile"
     server_config = mcp_config["mcpServers"][server_name]
-    print("[DEBUG] Server config:", json.dumps(server_config, indent=2))
+    console.print(Panel(f"[bold]Connecting to {server_name} MCP server[/bold]", style="green"))
 
     async with create_session(server_config) as session:
-        print(f"[DEBUG] Connected to {server_name} MCP server.")
-        
-        # Load tools
+        console.print(f"[green]Connected to {server_name} MCP server[/green]")
+
         tools = await load_mcp_tools(session)
-        print(f"[DEBUG] Loaded {len(tools)} tools")
-        
-        # List available resources
-        resources = await list_resources(session)
-        print(f"[DEBUG] Found {len(resources)} resources")
-        
-        if resources:
-            print("\n=== AVAILABLE RESOURCES ===")
-            for resource in resources:
-                print(f"- {resource.uri} ({resource.mimeType}): {resource.name}")
-
-        # Build graph with both tools and session for resources
         graph = build_agent_graph(tools=tools, session=session)
-        graph_config = {"configurable": {"thread_id": "1"}}
+        thread_id_counter = 0
 
-        print("\nSpecial commands:")
-        print("- Type 'resources' to list all available MCP resources")
-        print("- Type 'read <resource_uri>' to read a specific resource")
-        print("- Type 'quit' or 'exit' to end the session")
-        print("-"*60)
+        console.print(f"\n[bold blue]Loaded {len(tools)} tools.[/bold blue]")
+        console.print("\n[bold]Special commands:[/bold]\n- resources, read <uri>, quit/exit\n" + "-"*60)
 
         while True:
-            user_input = input("\n\nUSER: ")
-            if user_input in ["quit", "exit"]:
+            user_input = console.input("\n[bold yellow]USER:[/bold yellow] ")
+            if user_input.lower() in ["quit", "exit"]:
                 break
 
-            # Handle resource commands
             if await handle_resource_commands(user_input, session):
                 continue
 
-            print("\n ----  USER  ---- \n\n", user_input)
-            print("\n ----  LAST MILE AGENT  ---- \n\n")
+            thread_id_counter += 1
+            graph_config = {"configurable": {"thread_id": str(thread_id_counter)}}
 
-            async for response in stream_graph_response(
-                input=AgentState(messages=[HumanMessage(content=user_input)]),
-                graph=graph,
-                config=graph_config
-            ):
-                print(response, end="", flush=True)
+            console.print(Panel(f"[bold]LAST MILE AGENT RESPONSE[/bold]", style="cyan", border_style="cyan"))
+            
+            messages = [HumanMessage(content=user_input)]
+            
+            async for chunk in graph.astream({"messages": messages}, config=graph_config):
+                if "Synapse" in chunk:
+                    agent_message = chunk["Synapse"]["messages"][-1]
+                    if agent_message.content:
+                        # --- FIX: RENDER AGENT CONTENT AS MARKDOWN ---
+                        console.print(Markdown(agent_message.content))
+                    if agent_message.tool_calls:
+                        if agent_message.content:
+                            console.print()
+                        console.print(Panel("[bold magenta]TOOL CALL[/bold magenta]", expand=False, border_style="magenta"))
+                        for tool_call in agent_message.tool_calls:
+                            args_str = json.dumps(tool_call.get("args", {}), indent=2)
+                            console.print(Text(f"Tool: {tool_call['name']}\nArgs:\n{args_str}", "magenta"))
+                        console.print("\n", end="")
+
+                elif "tools" in chunk:
+                    tool_message = chunk["tools"]["messages"][-1]
+                    console.print(Panel(f"[bold blue]TOOL RESULT: {tool_message.name}[/bold blue]", expand=False, border_style="blue"))
+                    try:
+                        result_json = json.loads(tool_message.content)
+                        console.print(json.dumps(result_json, indent=2))
+                    except (json.JSONDecodeError, TypeError):
+                        console.print(tool_message.content)
+                    console.print("\n", end="")
+
+            console.print("\n" + "-"*60)
 
 
 if __name__ == "__main__":
-    import asyncio
-    import nest_asyncio
     nest_asyncio.apply()
     asyncio.run(main())
