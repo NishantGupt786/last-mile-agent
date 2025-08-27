@@ -446,7 +446,6 @@ Now, based strictly on the incident details provided, output your JSON response.
           ),
         description: z
           .string()
-          .optional()
           .describe(
             "Detailed description of what occurred during the incident"
           ),
@@ -458,7 +457,6 @@ Now, based strictly on the incident details provided, output your JSON response.
           ),
         orderId: z
           .string()
-          .optional()
           .describe("ID of the order this incident relates to (if applicable)"),
       })
       .optional(),
